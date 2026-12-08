@@ -6,6 +6,13 @@ consistency guarantees under concurrent payments.
 **Stack:** Node.js 22 + Express 5 (plain JavaScript) · PostgreSQL 16 (one database per service) ·
 Redis 7 (OTP) · Mailpit (SMTP for dev) · Docker Compose · React + Vite (web UI in `frontend/`)
 
+| | |
+|---|---|
+| **Slides** | [docs/slides/iBanking-SOA-Midterm-Slides.pdf](docs/slides/iBanking-SOA-Midterm-Slides.pdf) |
+| **Diagrams** | [docs/diagrams](docs/diagrams) (draw.io source + PNG: use case, ERD, architecture, sequence) |
+| **Demo video** | *coming soon* |
+| **API docs** | [docs/openapi.yaml](docs/openapi.yaml) (Swagger UI at http://localhost:8080/api/docs when running) |
+
 ## Architecture
 
 ```
