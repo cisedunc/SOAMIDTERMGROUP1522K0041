@@ -1,0 +1,321 @@
+openapi: 3.0.3
+info:
+  title: iBanking – Tuition Payment API
+  version: 1.0.0
+  description: |
+    Public API of the tuition payment subsystem, served through the API gateway.
+    All endpoints except login need `Authorization: Bearer <JWT>`.
+    Every error uses the same `Error` body; `code` tells the client what happened.
+servers:
+  - url: http://localhost:8080/api
+    description: API gateway (Docker Compose)
+tags:
+  - name: Auth
+  - name: Account
+  - name: Tuition
+  - name: Payments
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in with username and password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, example: an }
+                password: { type: string, example: '123456' }
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accessToken: { type: string }
+                  tokenType: { type: string, example: Bearer }
+                  expiresIn: { type: string, example: 2h }
+                  user: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { description: 'INVALID_CREDENTIALS', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /users/me:
+    get:
+      tags: [Account]
+      summary: Profile and available balance of the logged-in user
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /tuitions/{mssv}:
+    get:
+      tags: [Tuition]
+      summary: Look up a student and their outstanding tuition
+      parameters:
+        - name: mssv
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9A-Za-z]{8,10}$', example: 522H0001 }
+      responses:
+        '200':
+          description: Student found. `outstanding` is null when nothing is left to pay.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TuitionLookup' }
+        '400': { description: 'INVALID_MSSV', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: 'STUDENT_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /payments:
+    post:
+      tags: [Payments]
+      summary: Create a payment transaction and email an OTP
+      description: |
+        Payer details come from the logged-in account; the amount comes from tuition-service (full payment only).
+        Sending the same `Idempotency-Key` again returns the transaction created the first time (200).
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 100 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mssv, acceptTerms]
+              properties:
+                mssv: { type: string, example: 522H0001 }
+                acceptTerms: { type: boolean, enum: [true] }
+      responses:
+        '201':
+          description: Transaction created (PENDING_OTP), OTP sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transaction: { $ref: '#/components/schemas/Transaction' }
+                  payer:
+                    type: object
+                    properties:
+                      fullName: { type: string }
+                      phone: { type: string }
+                      email: { type: string }
+                  otpSentTo: { type: string, format: email }
+        '200':
+          description: Replay of an earlier request with the same Idempotency-Key
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transaction: { $ref: '#/components/schemas/Transaction' }
+                  replayed: { type: boolean, example: true }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: 'STUDENT_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: 'NO_OUTSTANDING_TUITION | TUITION_BEING_PROCESSED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: 'INSUFFICIENT_BALANCE', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      tags: [Payments]
+      summary: Transaction history of the logged-in user (newest first)
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Page of transactions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Transaction' } }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /payments/{id}:
+    get:
+      tags: [Payments]
+      summary: One transaction (only the payer can see it)
+      parameters: [{ $ref: '#/components/parameters/TxId' }]
+      responses:
+        '200':
+          description: Transaction
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Transaction' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: 'TRANSACTION_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /payments/{id}/otp/resend:
+    post:
+      tags: [Payments]
+      summary: Send a new OTP (the previous one stops working)
+      parameters: [{ $ref: '#/components/parameters/TxId' }]
+      responses:
+        '200':
+          description: New OTP sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transaction: { $ref: '#/components/schemas/Transaction' }
+                  otpSentTo: { type: string, format: email }
+        '404': { description: 'TRANSACTION_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: 'TRANSACTION_ALREADY_PROCESSED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429':
+          description: OTP_RESEND_TOO_SOON (see Retry-After header)
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /payments/{id}/confirm:
+    post:
+      tags: [Payments]
+      summary: Verify the OTP and run the payment
+      description: |
+        Re-checks everything at confirm time, then: lock tuition → debit account → mark tuition PAID →
+        SUCCESS → confirmation email. On failure the money is refunded / the lock released and the
+        transaction becomes FAILED with a failure code.
+      parameters: [{ $ref: '#/components/parameters/TxId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [otp]
+              properties:
+                otp: { type: string, pattern: '^\d{6}$', example: '761365' }
+      responses:
+        '200':
+          description: Paid
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transaction: { $ref: '#/components/schemas/Transaction' }
+                  balanceAfter: { type: integer, example: 31500000 }
+        '400': { description: 'OTP_INVALID (details.attemptsLeft) | VALIDATION_ERROR', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: 'TRANSACTION_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: 'TRANSACTION_ALREADY_PROCESSED | TUITION_BEING_PROCESSED | TUITION_ALREADY_PAID', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '410': { description: 'OTP_EXPIRED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: 'INSUFFICIENT_BALANCE | OTP_ATTEMPTS_EXCEEDED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /payments/{id}/cancel:
+    post:
+      tags: [Payments]
+      summary: Cancel a transaction that is still waiting for its OTP
+      parameters: [{ $ref: '#/components/parameters/TxId' }]
+      responses:
+        '200':
+          description: Cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transaction: { $ref: '#/components/schemas/Transaction' }
+        '404': { description: 'TRANSACTION_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: 'TRANSACTION_ALREADY_PROCESSED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    TxId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    User:
+      type: object
+      properties:
+        id: { type: integer, example: 1 }
+        username: { type: string, example: an }
+        fullName: { type: string, example: Nguyễn Văn An }
+        phone: { type: string, example: '0901234567' }
+        email: { type: string, format: email, example: an@example.com }
+        balance: { type: integer, description: Available balance in VND, example: 50000000 }
+    Fee:
+      type: object
+      properties:
+        tuitionId: { type: integer, example: 1 }
+        mssv: { type: string, example: 522H0001 }
+        semester: { type: string, example: HK1/2026-2027 }
+        amount: { type: integer, example: 18500000 }
+        status: { type: string, enum: [UNPAID, LOCKED, PAID] }
+        paidAt: { type: string, format: date-time, nullable: true }
+    TuitionLookup:
+      type: object
+      properties:
+        mssv: { type: string, example: 522H0001 }
+        studentName: { type: string, example: Phạm Quốc Bảo }
+        faculty: { type: string, example: Information Technology }
+        outstanding: { allOf: [{ $ref: '#/components/schemas/Fee' }], nullable: true }
+        payable: { type: boolean, description: true when the outstanding fee is UNPAID (not locked by another payment) }
+        fees: { type: array, items: { $ref: '#/components/schemas/Fee' } }
+    Transaction:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        mssv: { type: string }
+        studentName: { type: string }
+        tuitionId: { type: integer }
+        semester: { type: string }
+        amount: { type: integer }
+        status: { type: string, enum: [PENDING_OTP, PROCESSING, SUCCESS, FAILED, EXPIRED, CANCELLED] }
+        otpExpiresAt: { type: string, format: date-time, nullable: true }
+        failureCode: { type: string, nullable: true, example: INSUFFICIENT_BALANCE }
+        failureMessage: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time, nullable: true }
+    Error:
+      type: object
+      properties:
+        status: { type: integer, example: 409 }
+        code: { type: string, example: TUITION_ALREADY_PAID }
+        message: { type: string }
+        details: { nullable: true }
+        path: { type: string }
+        requestId: { type: string, format: uuid }
+        timestamp: { type: string, format: date-time }
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationError:
+      description: VALIDATION_ERROR or INVALID_JSON; `details` lists the invalid fields
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: UNAUTHENTICATED or INVALID_TOKEN
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

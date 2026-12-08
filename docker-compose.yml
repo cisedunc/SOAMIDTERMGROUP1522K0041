@@ -1,0 +1,95 @@
+name: ibanking-tuition
+
+x-service: &service
+  build:
+    context: .
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+
+services:
+  # ---------- Infrastructure ----------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports: ["5432:5432"]                 # exposed only so you can inspect the DBs during the demo
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d payment_db"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  mailpit:                                # fake SMTP server + web inbox
+    image: axllent/mailpit:latest
+    ports: ["8025:8025"]                  # http://localhost:8025
+
+  # ---------- Microservices ----------
+  account-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: account } }
+    environment:
+      PORT: 3001
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/account_db
+    depends_on: { postgres: { condition: service_healthy } }
+
+  tuition-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: tuition } }
+    environment:
+      PORT: 3002
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/tuition_db
+    depends_on: { postgres: { condition: service_healthy } }
+
+  payment-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: payment } }
+    environment:
+      PORT: 3003
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/payment_db
+      REDIS_URL: redis://redis:6379
+      ACCOUNT_URL: http://account-service:3001
+      TUITION_URL: http://tuition-service:3002
+      NOTIFICATION_URL: http://notification-service:3004
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  notification-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: notification } }
+    environment:
+      PORT: 3004
+    depends_on: [mailpit]
+
+  api-gateway:
+    <<: *service
+    build: { context: ., args: { SERVICE: gateway } }
+    environment:
+      PORT: 8080
+      ACCOUNT_URL: http://account-service:3001
+      TUITION_URL: http://tuition-service:3002
+      PAYMENT_URL: http://payment-service:3003
+    ports: ["8080:8080"]                  # the ONLY backend port exposed to the host
+    depends_on: [account-service, tuition-service, payment-service]
+
+  # ---------- Web UI ----------
+  web:
+    build: ./frontend
+    ports: ["3000:80"]                    # http://localhost:3000 (nginx serves the app, proxies /api to the gateway)
+    depends_on: [api-gateway]
+    restart: unless-stopped
+
+volumes:
+  pgdata:

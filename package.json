@@ -1,0 +1,40 @@
+{
+  "name": "ibanking-tuition",
+  "version": "0.1.0",
+  "private": true,
+  "description": "iBanking tuition payment subsystem - CS504070 SOA midterm (microservices)",
+  "scripts": {
+    "gateway": "node --watch services/gateway/src/index.js",
+    "account": "node --watch services/account/src/index.js",
+    "tuition": "node --watch services/tuition/src/index.js",
+    "payment": "node --watch services/payment/src/index.js",
+    "notification": "node --watch services/notification/src/index.js",
+    "dev": "concurrently -n gw,acc,tui,pay,noti -c gray,blue,green,magenta,yellow \"npm:gateway\" \"npm:account\" \"npm:tuition\" \"npm:payment\" \"npm:notification\"",
+    "db:init:local": "bash scripts/init-local-db.sh",
+    "test:smoke": "node scripts/concurrency-smoke.js",
+    "db:reset": "bash scripts/reset-data.sh",
+    "test": "node --test tests/*.test.js",
+    "test:concurrency": "node scripts/demo-concurrency.js",
+    "test:e2e": "node scripts/e2e-ui.js",
+    "test:all": "npm run db:reset && npm test && npm run db:reset && npm run test:concurrency",
+    "db:show": "docker compose exec -T postgres psql -U postgres -q < scripts/db-state.sql",
+    "db:show:local": "psql -q -d postgres < scripts/db-state.sql"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "http-proxy-middleware": "^3.0.10",
+    "ioredis": "^6.0.0",
+    "js-yaml": "^5.5.0",
+    "jsonwebtoken": "^9.0.3",
+    "nodemailer": "^10.3.1",
+    "pg": "^8.23.1",
+    "swagger-ui-express": "^5.0.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@apidevtools/swagger-parser": "^13.1.0",
+    "concurrently": "^10.0.6"
+  }
+}
