@@ -10,7 +10,6 @@ Redis 7 (OTP) · Mailpit (SMTP for dev) · Docker Compose · React + Vite (web U
 |---|---|
 | **Slides** | [docs/slides/iBanking-SOA-Midterm-Slides.pdf](docs/slides/iBanking-SOA-Midterm-Slides.pdf) |
 | **Diagrams** | [docs/diagrams](docs/diagrams) (draw.io source + PNG: use case, ERD, architecture, sequence) |
-| **Demo video** | *coming soon* |
 | **API docs** | [docs/openapi.yaml](docs/openapi.yaml) (Swagger UI at http://localhost:8080/api/docs when running) |
 
 ## Architecture
