@@ -16,6 +16,7 @@
     "test": "node --test tests/*.test.js",
     "test:concurrency": "node scripts/demo-concurrency.js",
     "test:e2e": "node scripts/e2e-ui.js",
+    "test:recovery": "node scripts/recovery-check.js",
     "test:all": "npm run db:reset && npm test && npm run db:reset && npm run test:concurrency",
     "db:show": "docker compose exec -T postgres psql -U postgres -q < scripts/db-state.sql",
     "db:show:local": "psql -q -d postgres < scripts/db-state.sql"

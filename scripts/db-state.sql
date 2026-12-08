@@ -4,7 +4,13 @@
 \connect account_db
 \echo
 \echo '=== account_db.users: balances (VND) ==='
-SELECT id, username, full_name, balance FROM users WHERE username IN ('an', 'binh', 'chau') ORDER BY id;
+SELECT id, username, full_name, balance, held, balance - held AS available
+  FROM users WHERE username IN ('an', 'binh', 'chau') ORDER BY id;
+\echo '=== account_db.holds: money reserved when a payment starts ==='
+SELECT u.username, h.amount, h.status, left(h.transaction_id::text, 8) AS tx,
+       to_char(h.expires_at, 'HH24:MI:SS') AS expires
+  FROM holds h JOIN users u ON u.id = h.user_id
+ WHERE u.username IN ('an', 'binh', 'chau') ORDER BY h.created_at;
 \echo '=== account_db.ledger_entries: debits / refunds ==='
 SELECT u.username, l.type, l.amount, l.balance_after, left(l.transaction_id::text, 8) AS tx
   FROM ledger_entries l JOIN users u ON u.id = l.user_id

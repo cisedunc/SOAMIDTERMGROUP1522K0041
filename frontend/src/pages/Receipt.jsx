@@ -97,6 +97,7 @@ export default function Receipt() {
         </dl>
 
         {ok && <p className="alert alert--info">A confirmation email has been sent to your inbox.</p>}
+        {state?.message && tx.status === 'PROCESSING' && <p className="alert alert--info">{state.message}</p>}
         {!ok && reason && <p className="alert alert--error">{reason}</p>}
         {!ok && !reason && tx.status === 'PENDING_OTP' && (
           <p className="alert alert--info">This transaction is waiting for its OTP.</p>

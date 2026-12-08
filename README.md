@@ -19,9 +19,9 @@ Browser ──► api-gateway :8080 ──► account-service :3001 ──► ac
 | Service | Responsibility | Data |
 |---|---|---|
 | api-gateway | Single entry point; verifies JWT, forwards `X-User-Id`; adds `X-Request-Id`; never exposes `/internal/*` | none |
-| account-service | Login (JWT), profile, balance; idempotent debit/credit ledger | `account_db` |
+| account-service | Login (JWT), profile, balance and holds (hold → capture / release); idempotent ledger | `account_db` |
 | tuition-service | Students & tuition fees; lock → pay / release state machine | `tuition_db` |
-| payment-service | Payment transactions (history), OTP, payment saga | `payment_db`, Redis |
+| payment-service | Payment transactions (history), OTP, payment saga + recovery sweeper | `payment_db`, Redis |
 | notification-service | Sends email via external SMTP | none |
 
 Diagrams (Use Case, ERD, Microservices Architecture, confirm-payment sequence):
@@ -104,21 +104,41 @@ Every error has the same shape:
 
 ## Consistency & concurrency
 
-- **Scenario 1 — one account, many payments:** debit is a single atomic
-  `UPDATE users SET balance = balance - :amt WHERE id = :id AND balance >= :amt`, plus `CHECK (balance >= 0)`.
-- **Scenario 2 — many payers, one tuition fee:** the saga first *locks* the fee with
-  `UPDATE ... SET status='LOCKED' WHERE status='UNPAID'`; only one locker can win. Backed by a partial
-  unique index: at most one `SUCCESS` payment per tuition fee.
-- **Idempotency:** ledger `UNIQUE (transaction_id, type)` → retried debit/refund applies once.
+**Reservation pattern.** The tuition fee and the money are reserved as soon as a payment **starts**
+(before the OTP is sent), not when it is confirmed. A payment that cannot go through is refused at once,
+and the customer never receives an OTP for it.
+
+```
+start    PENDING_OTP + fee LOCKED (by this payment) + amount HELD + OTP emailed
+confirm  OTP ok → PROCESSING → capture the hold (money leaves) → fee PAID → SUCCESS → confirmation email
+cancel / 5 wrong OTPs / not confirmed within 10 min (RESERVATION_SECONDS)
+         → CANCELLED / FAILED / EXPIRED, hold released, fee released, OTP invalidated
+```
+
+Account money model: `balance` (on the account), `held` (reserved for payments waiting for their OTP),
+**available = balance − held** (what the UI shows and what a new payment may use).
+
+- **Scenario 1 — one account, many payments:** the hold is one atomic statement,
+  `UPDATE users SET held = held + :amt WHERE id = :id AND balance - held >= :amt`, plus
+  `CHECK (held <= balance)` and `CHECK (balance >= 0)`. Postgres row-locks the user row, so concurrent
+  payments run one after another and each re-checks the *available* balance → the loser gets
+  `422 INSUFFICIENT_BALANCE` at start.
+- **Scenario 2 — many payers, one tuition fee:** the fee is locked at start with a conditional
+  `UPDATE ... SET status='LOCKED' WHERE status='UNPAID'`; only one payer can win, the others get
+  `409 TUITION_BEING_PROCESSED`. Backed by a partial unique index: at most one `SUCCESS` payment per fee.
+- **Idempotency:** `holds.transaction_id` is the primary key, ledger has `UNIQUE (transaction_id, type)`,
+  capture / release / pay / refund are all safe to repeat. `Idempotency-Key` header on `POST /payments`.
 - **Saga (payment-service, orchestration):** confirm → `PENDING_OTP → PROCESSING` (conditional, once) →
-  lock tuition → debit account → mark tuition PAID → `SUCCESS` → confirmation email.
-  On failure: refund (only what was actually debited) and release the lock, then `FAILED`.
-  Everything is re-checked at confirm time, not just when the transaction was created.
-- **Unknown outcomes (5xx / timeout):** every step is idempotent, so the saga compensates "just in case";
-  marking the fee PAID is retried (3 attempts) before a refund is considered.
-- **Known limitation:** if payment-service itself crashes in the middle of the saga, the tuition lock expires
-  on its own (`locked_until`) but the transaction stays `PROCESSING` and needs manual reconciliation
-  (a failed compensation is logged as `COMPENSATION_FAILED`). A recovery job / outbox is future work.
+  check the fee lock is still ours → capture the hold → mark the fee PAID → `SUCCESS` → email.
+  Compensation: refund (only if the money was captured), release the hold and the fee lock, then `FAILED`.
+- **Unknown outcomes (5xx / timeout):** idempotent steps are retried (3 attempts). If the outcome is still
+  unknown, the payment stays `PROCESSING` and confirm answers **`202`** ("being completed"); it is never
+  refunded on a guess (that could give the fee away for free).
+- **Recovery:** a sweeper in payment-service (every 30 s) picks up payments stuck in `PROCESSING` for more
+  than 60 s (crash, restart, unreachable service) and asks account-service how far they got:
+  hold `CAPTURED` → finish (fee PAID → `SUCCESS`), or refund if the fee was lost (`FAILED RECOVERY_REFUNDED`);
+  hold `HELD` / none → release everything (`FAILED PAYMENT_INTERRUPTED`). account-service also releases
+  any hold left `HELD` 60 s after it expired. Verified by `npm run test:recovery`.
 
 ### OTP rules (brief, section 3)
 
@@ -139,6 +159,7 @@ Every error has the same shape:
 | 400 | `VALIDATION_ERROR`, `INVALID_JSON`, `OTP_INVALID` |
 | 401 | `UNAUTHENTICATED`, `INVALID_TOKEN`, `INVALID_CREDENTIALS` |
 | 404 | `STUDENT_NOT_FOUND`, `TRANSACTION_NOT_FOUND` (also for other users' transactions) |
+| 202 | confirm accepted but the outcome is not known yet (recovery will finish it) |
 | 409 | `NO_OUTSTANDING_TUITION`, `TUITION_BEING_PROCESSED`, `TUITION_ALREADY_PAID`, `TRANSACTION_ALREADY_PROCESSED` |
 | 410 | `OTP_EXPIRED` |
 | 422 | `INSUFFICIENT_BALANCE`, `OTP_ATTEMPTS_EXCEEDED` |
@@ -153,8 +174,10 @@ React + Vite in `frontend/`. The main flow is: login → account page (balance, 
 
 - Payer fields are read-only (taken from the logged-in account)
 - The MSSV is looked up automatically; the amount always comes from the server (full payment only)
-- **Confirm transaction** stays disabled until there is unpaid tuition, balance ≥ amount and the terms are accepted,
-  and the text next to it says what is missing
+- **Confirm transaction** stays disabled until there is unpaid tuition, available balance ≥ amount and the terms
+  are accepted, and the text next to it says what is missing
+- The account page and the slip show the **available** balance; while a payment waits for its OTP they also
+  show the amount held for it
 - In Docker, nginx serves the app and proxies `/api` to the gateway (same origin, no CORS)
 
 ### End-to-end UI test (Playwright)
@@ -164,8 +187,8 @@ npm i -D playwright && npx playwright install chromium     # once
 WEB_URL=http://localhost:3000 SCREENSHOTS=docs/screenshots node scripts/e2e-ui.js   # needs fresh data
 ```
 
-Checks 11 things across the whole flow in a real browser (wrong password, read-only payer fields, button
-gating, slip locked during OTP, wrong OTP, receipt, updated balance and history, already-paid tuition).
+Checks 12 things across the whole flow in a real browser (wrong password, read-only payer fields, button
+gating, slip locked during OTP, amount held at start, wrong OTP, receipt, updated balance and history, already-paid tuition).
 
 ## Automated tests
 
@@ -173,9 +196,10 @@ All tests run against the real, running system (Docker or local). `npm run db:re
 
 | Command | What | Checks |
 |---|---|---|
-| `npm test` | API integration tests (`tests/api.test.js`, node:test) | 19 |
+| `npm test` | API integration tests (`tests/api.test.js`, node:test) | 21 |
 | `npm run test:concurrency` | the brief's two concurrency scenarios + double-click | 9 |
-| `npm run test:e2e` | browser end-to-end (Playwright), see *Web UI* | 11 |
+| `npm run test:recovery` | crash in the middle of a payment → recovered, no money lost or taken twice | 8 |
+| `npm run test:e2e` | browser end-to-end (Playwright), see *Web UI* | 12 |
 | `npm run test:all` | reset → API tests → reset → concurrency | |
 
 OTPs are read from the Mailpit inbox (`MAILPIT_URL`, default http://localhost:8025); for a local run with
@@ -193,13 +217,25 @@ docker compose down -v && docker compose up --build -d   # fresh data
 node scripts/demo-concurrency.js
 ```
 
-1. binh (20,000,000) confirms 18,500,000 and 15,000,000 at once → one `SUCCESS`, one `422 INSUFFICIENT_BALANCE`
-2. an and chau confirm 523H0005 at once → one `SUCCESS`, one `409`; only the winner is charged
+1. binh (20,000,000) starts 18,500,000 and 15,000,000 at once → one holds the money, the other gets
+   `422 INSUFFICIENT_BALANCE` immediately (no OTP); the winner is confirmed → balance 1,500,000
+2. an and chau start paying 523H0005 at once → one gets the fee, the other `409 TUITION_BEING_PROCESSED`
+   immediately; only the winner is charged
 3. one transaction confirmed 5× in parallel (double click) → one `200`, the rest `409`; charged once
 
 Local run without Docker: `OTP_LOG=<notification-service log file> node scripts/demo-concurrency.js` (with `MAIL_MODE=log`).
 
 Tip for the live demo: set `OTP_TTL_SECONDS=30` in `.env` to show OTP expiry quickly.
+
+## Recovery check
+
+```powershell
+$env:RECOVERY_AFTER_SECONDS=2; $env:SWEEP_INTERVAL_MS=1000; docker compose up -d   # fast recovery
+npm run db:reset; npm run test:recovery
+```
+
+Simulates payment-service crashing mid-payment in three places (before the capture, after the capture,
+after the capture with the fee lost to another payer) and checks each one ends consistently.
 
 ## Project layout
 

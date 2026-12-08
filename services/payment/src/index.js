@@ -4,12 +4,25 @@
  * DB: payment_db (Postgres) + Redis (OTP with TTL)
  *
  * Public (through gateway):
- *   POST /payments                 create transaction (PENDING_OTP) + email OTP
+ *   POST /payments                 start a payment: lock the tuition, hold the money, email an OTP
  *   GET  /payments                 my transaction history (?limit=&offset=)
  *   GET  /payments/:id             one transaction (owner only)
  *   POST /payments/:id/otp/resend  new OTP for the same transaction (30 s cooldown)
- *   POST /payments/:id/confirm     verify OTP + run the payment saga
- *   POST /payments/:id/cancel      cancel a PENDING_OTP transaction
+ *   POST /payments/:id/confirm     verify the OTP, then capture the money and mark the tuition PAID
+ *   POST /payments/:id/cancel      cancel a transaction that is waiting for its OTP
+ *
+ * Reservation pattern: the tuition fee and the money are reserved as soon as the payment STARTS,
+ * not when it is confirmed. A second payer for the same fee, or a payment the available balance
+ * cannot cover, is refused immediately, before any OTP is sent.
+ *
+ *   start   : PENDING_OTP + tuition LOCKED (by this payment) + amount HELD + OTP emailed
+ *   confirm : OTP ok -> PROCESSING -> capture hold -> tuition PAID -> SUCCESS -> confirmation email
+ *   cancel / 5 wrong OTPs / not confirmed within RESERVATION_SECONDS:
+ *             CANCELLED / FAILED / EXPIRED + hold released + tuition released + OTP invalidated
+ *
+ * Unknown outcomes (timeout / 5xx after retries): a payment never leaves PROCESSING until the money
+ * state is known. Confirm answers 202 (still processing) and the recovery sweeper asks
+ * account-service what really happened, then finishes or undoes the saga.
  */
 const { randomUUID, randomInt } = require('crypto');
 const Redis = require('ioredis');
@@ -33,7 +46,13 @@ const PORT = Number(process.env.PORT || 3003);
 const OTP_TTL = Math.min(Number(process.env.OTP_TTL_SECONDS || 300), 300); // brief: at most 5 minutes
 const OTP_MAX_ATTEMPTS = Number(process.env.OTP_MAX_ATTEMPTS || 5);
 const OTP_RESEND_COOLDOWN = Number(process.env.OTP_RESEND_COOLDOWN_SECONDS || 30);
-const TX_TTL = Number(process.env.TX_TTL_SECONDS || 900); // an unconfirmed transaction expires after 15 min
+// How long a started payment keeps the tuition locked and the money held while waiting for the OTP
+const RESERVATION_SECONDS = Number(process.env.RESERVATION_SECONDS || process.env.TX_TTL_SECONDS || 600);
+const LOCK_TTL = Math.min(RESERVATION_SECONDS + 60, 900); // a little longer than the payment itself
+// A saga takes a few seconds even with every retry, so a payment still PROCESSING after this long was
+// interrupted (crash, restart, unreachable service) and is recovered by the sweeper.
+const RECOVERY_AFTER_SECONDS = Number(process.env.RECOVERY_AFTER_SECONDS || 60);
+const SWEEP_INTERVAL_MS = Number(process.env.SWEEP_INTERVAL_MS || 30_000);
 
 const pool = createPool(process.env.DATABASE_URL || 'postgres://postgres:postgres@localhost:5432/payment_db');
 const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', { maxRetriesPerRequest: 2 });
@@ -58,6 +77,7 @@ const toTx = (t) => ({
   amount: t.amount,
   status: t.status,
   otpExpiresAt: t.otp_expires_at,
+  reservedUntil: new Date(new Date(t.created_at).getTime() + RESERVATION_SECONDS * 1000),
   failureCode: t.failure_code,
   failureMessage: t.failure_message,
   createdAt: t.created_at,
@@ -147,7 +167,7 @@ async function issueOtp(tx, requestId) {
  *   410 OTP_EXPIRED, 400 OTP_INVALID, 422 OTP_ATTEMPTS_EXCEEDED (transaction FAILED),
  *   409 if another request consumed it at the same moment.
  */
-async function verifyAndConsumeOtp(tx, otp) {
+async function verifyAndConsumeOtp(tx, otp, requestId) {
   const key = `otp:tx:${tx.id}`;
   const stored = await redis.hgetall(key);
   if (!stored.code) {
@@ -163,11 +183,7 @@ async function verifyAndConsumeOtp(tx, otp) {
   if (stored.code !== otp) {
     const attempts = await redis.hincrby(key, 'attempts', 1);
     if (attempts >= OTP_MAX_ATTEMPTS) {
-      await clearOtp(tx.id);
-      await transition(tx.id, 'PENDING_OTP', 'FAILED', {
-        code: 'OTP_ATTEMPTS_EXCEEDED',
-        message: 'Too many wrong OTP attempts',
-      });
+      await endPending(tx, 'FAILED', 'OTP_ATTEMPTS_EXCEEDED', 'Too many wrong OTP attempts', requestId);
       throw unprocessable('OTP_ATTEMPTS_EXCEEDED', 'Too many wrong OTP attempts, the transaction was cancelled');
     }
     throw badRequest('OTP_INVALID', 'OTP is incorrect', { attemptsLeft: OTP_MAX_ATTEMPTS - attempts });
@@ -180,6 +196,52 @@ async function verifyAndConsumeOtp(tx, otp) {
     throw conflict('TRANSACTION_ALREADY_PROCESSED', 'This OTP has already been used');
   }
   if ((await redis.get(`otp:code:${otp}`)) === tx.id) await redis.del(`otp:code:${otp}`);
+}
+
+// =====================================================================================
+// Reservations and compensation
+// =====================================================================================
+
+/** Run a compensating step. A failure is logged for manual reconciliation; locks and holds also time out on their own. */
+async function compensate(step, fn, txId, requestId) {
+  try {
+    await fn();
+  } catch (err) {
+    log(SERVICE, 'error', 'COMPENSATION_FAILED', { requestId, transactionId: txId, step, error: err.message });
+  }
+}
+
+/** Retry an idempotent call when the outcome is unknown (5xx / timeout). A 4xx is a definite answer: no retry. */
+async function withRetry(fn, attempts = 3) {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err.status < 500 || i >= attempts) throw err;
+      await new Promise((r) => setTimeout(r, 200 * i));
+    }
+  }
+}
+
+// Every compensation call is idempotent and a no-op when there is nothing to undo.
+const releaseTuition = (tx, requestId) =>
+  compensate('release-tuition', () => tuition('POST', `/internal/tuitions/${tx.tuition_id}/release`, { body: { transactionId: tx.id }, requestId }), tx.id, requestId);
+const releaseHold = (tx, requestId) =>
+  compensate('release-hold', () => account('POST', `/internal/holds/${tx.id}/release`, { requestId }), tx.id, requestId);
+
+/** Refund that must succeed (throws), used when the money has definitely moved. Idempotent. */
+const refundStrict = (tx, requestId) =>
+  account('POST', `/internal/accounts/${tx.payer_id}/refund`, { body: { transactionId: tx.id }, requestId });
+
+/** End a payment that is still waiting for its OTP, and give back everything it reserved. */
+async function endPending(tx, status, code, message, requestId) {
+  const ended = await transition(tx.id, 'PENDING_OTP', status, { code, message });
+  if (!ended) return null; // someone else (confirm, cancel, the sweeper) got there first
+  await releaseHold(tx, requestId);
+  await releaseTuition(tx, requestId);
+  await clearOtp(tx.id);
+  log(SERVICE, 'info', 'payment ended', { requestId, transactionId: tx.id, status, code });
+  return ended;
 }
 
 // =====================================================================================
@@ -199,56 +261,77 @@ app.post('/payments', async (req, res) => {
   const payerId = currentUserId(req);
   const { mssv } = validate(createSchema, req.body);
   const idemKey = req.get('idempotency-key')?.slice(0, 100) || null;
+  const findByKey = async () =>
+    (await pool.query('SELECT * FROM payment_transactions WHERE payer_id = $1 AND idempotency_key = $2', [payerId, idemKey])).rows[0];
 
   // Same Idempotency-Key from the same payer -> return the transaction created the first time
   if (idemKey) {
-    const { rows } = await pool.query(
-      'SELECT * FROM payment_transactions WHERE payer_id = $1 AND idempotency_key = $2',
-      [payerId, idemKey],
-    );
-    if (rows[0]) return res.status(200).json({ transaction: toTx(rows[0]), replayed: true });
+    const prev = await findByKey();
+    if (prev) return res.status(200).json({ transaction: toTx(prev), replayed: true });
   }
 
   // Payer info always comes from the account, never from the request body
   const payer = await account('GET', `/internal/users/${payerId}`, { requestId: req.id });
   const info = await tuition('GET', `/tuitions/${encodeURIComponent(mssv)}`, { requestId: req.id });
 
+  // Early, friendly checks. The real guarantees are the lock and the hold below.
   if (!info.outstanding) throw conflict('NO_OUTSTANDING_TUITION', 'This student has no tuition left to pay');
   if (!info.payable) throw conflict('TUITION_BEING_PROCESSED', 'This tuition fee is being paid in another transaction');
   const fee = info.outstanding;
-  if (payer.balance < fee.amount) {
+  if (payer.availableBalance < fee.amount) {
     throw unprocessable('INSUFFICIENT_BALANCE', 'Available balance is not enough for this payment', {
-      balance: payer.balance,
+      availableBalance: payer.availableBalance,
       required: fee.amount,
     });
   }
 
   let tx;
   try {
-    const { rows } = await pool.query(
-      `INSERT INTO payment_transactions
-         (id, payer_id, payer_email, mssv, student_name, tuition_id, semester, amount, status, idempotency_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING_OTP', $9)
-       RETURNING *`,
-      [randomUUID(), payerId, payer.email, info.mssv, info.studentName, fee.tuitionId, fee.semester, fee.amount, idemKey],
-    );
-    tx = rows[0];
+    tx = (
+      await pool.query(
+        `INSERT INTO payment_transactions
+           (id, payer_id, payer_email, mssv, student_name, tuition_id, semester, amount, status, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING_OTP', $9)
+         RETURNING *`,
+        [randomUUID(), payerId, payer.email, info.mssv, info.studentName, fee.tuitionId, fee.semester, fee.amount, idemKey],
+      )
+    ).rows[0];
   } catch (err) {
-    if (err.code === '23505' && idemKey) {
-      // Two requests with the same Idempotency-Key raced; return the winner
-      const { rows } = await pool.query(
-        'SELECT * FROM payment_transactions WHERE payer_id = $1 AND idempotency_key = $2',
-        [payerId, idemKey],
-      );
-      return res.status(200).json({ transaction: toTx(rows[0]), replayed: true });
-    }
+    // Two requests with the same Idempotency-Key raced; return the winner
+    if (err.code === '23505' && idemKey) return res.status(200).json({ transaction: toTx(await findByKey()), replayed: true });
     throw err;
   }
 
+  // 1. Reserve the tuition fee. Scenario 2: of several payers starting at once, only one gets the lock.
+  try {
+    await tuition('POST', `/internal/tuitions/${tx.tuition_id}/lock`, {
+      body: { transactionId: tx.id, ttlSeconds: LOCK_TTL },
+      requestId: req.id,
+    });
+  } catch (err) {
+    if (err.status >= 500) await releaseTuition(tx, req.id); // the lock may have been applied before the error
+    await transition(tx.id, 'PENDING_OTP', 'FAILED', { code: err.code, message: err.message });
+    throw err;
+  }
+
+  // 2. Hold the money. Scenario 1: payments that the available balance cannot cover are refused here.
+  try {
+    await account('POST', `/internal/accounts/${payerId}/holds`, {
+      body: { transactionId: tx.id, amount: Number(tx.amount), ttlSeconds: LOCK_TTL },
+      requestId: req.id,
+    });
+  } catch (err) {
+    if (err.status >= 500) await releaseHold(tx, req.id);
+    await releaseTuition(tx, req.id);
+    await transition(tx.id, 'PENDING_OTP', 'FAILED', { code: err.code, message: err.message });
+    throw err;
+  }
+
+  // 3. Email the OTP
   try {
     tx = await issueOtp(tx, req.id);
   } catch (err) {
-    await transition(tx.id, 'PENDING_OTP', 'FAILED', { code: err.code || 'OTP_SEND_FAILED', message: err.message });
+    await endPending(tx, 'FAILED', err.code || 'OTP_SEND_FAILED', err.message, req.id);
     throw err;
   }
 
@@ -291,12 +374,8 @@ app.post('/payments/:id/otp/resend', async (req, res) => {
 
 app.post('/payments/:id/cancel', async (req, res) => {
   const tx = await getOwnTx(req.params.id, currentUserId(req));
-  const cancelled = await transition(tx.id, 'PENDING_OTP', 'CANCELLED', {
-    code: 'CANCELLED_BY_USER',
-    message: 'Cancelled by user',
-  });
-  if (!cancelled) requirePending(tx); // throws 409 with the current status
-  await clearOtp(tx.id);
+  const cancelled = await endPending(tx, 'CANCELLED', 'CANCELLED_BY_USER', 'Cancelled by user', req.id);
+  if (!cancelled) requirePending(await getOwnTx(tx.id, tx.payer_id)); // throws 409 with the current status
   res.json({ transaction: toTx(cancelled) });
 });
 
@@ -308,95 +387,51 @@ app.post('/payments/:id/confirm', async (req, res) => {
   const tx = await getOwnTx(req.params.id, payerId);
   requirePending(tx);
 
-  await verifyAndConsumeOtp(tx, otp);
+  await verifyAndConsumeOtp(tx, otp, req.id);
 
   // PENDING_OTP -> PROCESSING exactly once (double-click / replay protection)
   const claimed = await transition(tx.id, 'PENDING_OTP', 'PROCESSING');
   if (!claimed) throw conflict('TRANSACTION_ALREADY_PROCESSED', 'Transaction is already being processed');
 
-  const { transaction, balanceAfter } = await runPaymentSaga(claimed, req.id);
-  res.json({ transaction: toTx(transaction), balanceAfter });
+  const result = await runPaymentSaga(claimed, req.id);
+  if (result.pending) {
+    return res.status(202).json({
+      transaction: toTx(result.transaction),
+      pending: true,
+      message: 'The payment is being completed. Its final status will appear in your history shortly.',
+    });
+  }
+  res.json({ transaction: toTx(result.transaction), balanceAfter: result.balanceAfter });
 });
 
 // =====================================================================================
-// Payment saga (orchestration). Every step re-checks the data at confirm time.
-//   1. tuition: lock fee (UNPAID -> LOCKED)   -> scenario 2: only one payer can hold it
-//   2. account: debit balance (balance >= amt) -> scenario 1: never overspend
-//   3. tuition: mark fee PAID
-//   4. payment: SUCCESS  + confirmation email
-// Compensation on failure: refund (if debited) and release the lock, then FAILED.
+// Confirmation saga (orchestration). The reservations made at start become the real thing:
+//   1. tuition: re-check that this payment still holds the lock (and extend it)
+//   2. account: capture the hold         (the money leaves the account)
+//   3. tuition: LOCKED -> PAID
+//   4. payment: SUCCESS + confirmation email (best effort)
+// Compensation: refund (if captured), release the hold and the tuition lock, then FAILED.
+// Unknown outcome (5xx / timeout after retries): stay PROCESSING and answer 202; the recovery
+// sweeper (recoverPayment) finishes or undoes it once the services answer again.
 // =====================================================================================
 
-async function compensate(step, fn, tx, requestId) {
+/** Hold status from account-service: the hold, null if there is none, undefined if account-service did not answer. */
+async function holdStatus(txId, requestId) {
   try {
-    await fn();
+    return await account('GET', `/internal/holds/${txId}`, { requestId });
   } catch (err) {
-    // Needs manual reconciliation; the tuition lock also expires on its own.
-    log(SERVICE, 'error', 'COMPENSATION_FAILED', { requestId, transactionId: tx.id, step, error: err.message });
+    return err.status === 404 ? null : undefined;
   }
 }
 
-/** Retry an idempotent call when the outcome is unknown (5xx / timeout). 4xx is a definite answer: no retry. */
-async function withRetry(fn, attempts = 3) {
-  for (let i = 1; ; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (err.status < 500 || i >= attempts) throw err;
-      await new Promise((r) => setTimeout(r, 200 * i));
-    }
-  }
+/** Leave the payment in PROCESSING (outcome unknown); the recovery sweeper will settle it. */
+async function pending(tx, step, err, requestId) {
+  log(SERVICE, 'error', 'payment outcome unknown, left for recovery', { requestId, transactionId: tx.id, step, error: err.message });
+  const { rows } = await pool.query('SELECT * FROM payment_transactions WHERE id = $1', [tx.id]);
+  return { transaction: rows[0], pending: true };
 }
 
-async function runPaymentSaga(tx, requestId) {
-  const body = { transactionId: tx.id };
-  const release = () =>
-    compensate('release-tuition', () => tuition('POST', `/internal/tuitions/${tx.tuition_id}/release`, { body, requestId }), tx, requestId);
-  const refund = () =>
-    compensate('refund', () => account('POST', `/internal/accounts/${tx.payer_id}/refund`, { body, requestId }), tx, requestId);
-
-  const fail = async (err) => {
-    await transition(tx.id, 'PROCESSING', 'FAILED', { code: err.code || 'PAYMENT_FAILED', message: err.message });
-    log(SERVICE, 'info', 'payment failed', { requestId, transactionId: tx.id, code: err.code });
-    throw err;
-  };
-
-  // 1. lock the tuition fee
-  try {
-    await tuition('POST', `/internal/tuitions/${tx.tuition_id}/lock`, { body: { ...body, ttlSeconds: 60 }, requestId });
-  } catch (err) {
-    if (err.status >= 500) await release(); // the lock may have been applied before the error
-    return fail(err);
-  }
-
-  // 2. debit the payer
-  let debit;
-  try {
-    debit = await account('POST', `/internal/accounts/${tx.payer_id}/debit`, {
-      body: { ...body, amount: tx.amount },
-      requestId,
-    });
-  } catch (err) {
-    if (err.status >= 500) await refund(); // unknown outcome: refund is a no-op if nothing was debited
-    await release();
-    return fail(err);
-  }
-
-  // 3. mark the tuition fee as paid. The call is idempotent, so an unknown outcome (5xx / timeout)
-  //    is retried before we give up: refunding a fee that was in fact marked PAID would be worse.
-  try {
-    await withRetry(() => tuition('POST', `/internal/tuitions/${tx.tuition_id}/pay`, { body, requestId }));
-  } catch (err) {
-    await refund();
-    await release();
-    return fail(err);
-  }
-
-  // 4. done
-  const done = await transition(tx.id, 'PROCESSING', 'SUCCESS');
-  log(SERVICE, 'info', 'payment succeeded', { requestId, transactionId: tx.id, amount: tx.amount });
-
-  // Confirmation email: best effort, a mail problem must not undo a completed payment
+function sendConfirmation(tx, balanceAfter, requestId) {
   notification('POST', '/internal/notifications/email', {
     requestId,
     body: {
@@ -408,33 +443,137 @@ async function runPaymentSaga(tx, requestId) {
         `Transaction ID: ${tx.id}`,
         `Student: ${tx.student_name} (student ID ${tx.mssv}) - ${tx.semester}`,
         `Amount: ${vnd(tx.amount)}`,
-        `Remaining available balance: ${vnd(debit.balanceAfter)}`,
+        ...(balanceAfter !== undefined ? [`Balance after payment: ${vnd(balanceAfter)}`] : []),
         `Time: ${vnTime(new Date())} (Vietnam time)`,
       ].join('\n'),
     },
-  }).catch((err) =>
-    log(SERVICE, 'error', 'confirmation email failed', { requestId, transactionId: tx.id, error: err.message }),
-  );
-
-  return { transaction: done, balanceAfter: debit.balanceAfter };
+  }).catch((err) => log(SERVICE, 'error', 'confirmation email failed', { requestId, transactionId: tx.id, error: err.message }));
 }
 
-// Expire transactions that were never confirmed (runs every 30 s)
+async function runPaymentSaga(tx, requestId) {
+  const fail = async (err) => {
+    await transition(tx.id, 'PROCESSING', 'FAILED', { code: err.code || 'PAYMENT_FAILED', message: err.message });
+    log(SERVICE, 'info', 'payment failed', { requestId, transactionId: tx.id, code: err.code });
+    throw err;
+  };
+
+  // 1. Still ours? (the lock lasts longer than the reservation, so this only fails if something went badly wrong)
+  try {
+    await tuition('POST', `/internal/tuitions/${tx.tuition_id}/lock`, { body: { transactionId: tx.id, ttlSeconds: 120 }, requestId });
+  } catch (err) {
+    await releaseHold(tx, requestId);
+    return fail(err);
+  }
+
+  // 2. Capture the held money (idempotent, so an unknown outcome is retried)
+  let captured;
+  try {
+    captured = await withRetry(() => account('POST', `/internal/holds/${tx.id}/capture`, { requestId }));
+  } catch (err) {
+    if (err.status >= 500) {
+      // Unknown outcome: ask account-service what really happened before deciding
+      const hold = await holdStatus(tx.id, requestId);
+      if (hold === undefined) return pending(tx, 'capture', err, requestId); // still unknown -> recovery sweeper
+      if (hold?.status === 'CAPTURED') captured = { balanceAfter: undefined }; // it went through after all: carry on
+    }
+    if (!captured) {
+      await releaseHold(tx, requestId);
+      await releaseTuition(tx, requestId);
+      return fail(err);
+    }
+  }
+
+  // 3. Mark the tuition PAID (idempotent, retried). The money has already moved, so:
+  //    - unknown outcome -> stay PROCESSING, the recovery sweeper retries `pay`
+  //      (refunding a fee that was in fact marked PAID would give the tuition away)
+  //    - definite refusal (the lock was lost) -> refund, which MUST succeed before FAILED
+  try {
+    await withRetry(() => tuition('POST', `/internal/tuitions/${tx.tuition_id}/pay`, { body: { transactionId: tx.id }, requestId }));
+  } catch (err) {
+    if (err.status >= 500) return pending(tx, 'pay', err, requestId);
+    try {
+      await refundStrict(tx, requestId);
+    } catch (refundErr) {
+      return pending(tx, 'refund', refundErr, requestId);
+    }
+    await releaseTuition(tx, requestId);
+    return fail(err);
+  }
+
+  // 4. Done. After the money has moved nothing may undo the payment: the email is best effort.
+  const done = await transition(tx.id, 'PROCESSING', 'SUCCESS');
+  log(SERVICE, 'info', 'payment succeeded', { requestId, transactionId: tx.id, amount: tx.amount });
+  sendConfirmation(tx, captured.balanceAfter, requestId);
+  return { transaction: done, balanceAfter: captured.balanceAfter };
+}
+
+/**
+ * Saga recovery: settle a payment left in PROCESSING (crash, restart or an unreachable service in the
+ * middle of the saga). The hold in account-service says how far it got:
+ *   CAPTURED       -> the money was taken: mark the fee PAID -> SUCCESS
+ *                     (fee lost to another payer -> refund -> FAILED RECOVERY_REFUNDED)
+ *   HELD           -> no money moved: release the hold and the fee -> FAILED PAYMENT_INTERRUPTED
+ *   RELEASED, none -> release the fee -> FAILED PAYMENT_INTERRUPTED
+ * Anything that does not answer -> try again on the next sweep. Every call is idempotent.
+ */
+async function recoverPayment(tx) {
+  const requestId = 'recovery';
+  const hold = await holdStatus(tx.id, requestId);
+  if (hold === undefined) return; // account-service unreachable: next sweep
+
+  if (hold?.status === 'CAPTURED') {
+    try {
+      await tuition('POST', `/internal/tuitions/${tx.tuition_id}/pay`, { body: { transactionId: tx.id }, requestId });
+    } catch (err) {
+      if (err.status >= 500) return; // tuition-service unreachable: next sweep
+      await refundStrict(tx, requestId); // throws -> next sweep
+      await releaseTuition(tx, requestId);
+      await transition(tx.id, 'PROCESSING', 'FAILED', {
+        code: 'RECOVERY_REFUNDED',
+        message: 'The payment was interrupted and the tuition could not be marked paid; the amount was refunded',
+      });
+      log(SERVICE, 'info', 'recovered payment: refunded', { transactionId: tx.id });
+      return;
+    }
+    const done = await transition(tx.id, 'PROCESSING', 'SUCCESS');
+    if (done) sendConfirmation(done, undefined, requestId);
+    log(SERVICE, 'info', 'recovered payment: completed', { transactionId: tx.id });
+    return;
+  }
+
+  if (hold?.status === 'HELD') await releaseHold(tx, requestId);
+  await releaseTuition(tx, requestId);
+  await transition(tx.id, 'PROCESSING', 'FAILED', {
+    code: 'PAYMENT_INTERRUPTED',
+    message: 'The payment was interrupted before any money moved',
+  });
+  log(SERVICE, 'info', 'recovered payment: rolled back', { transactionId: tx.id });
+}
+
+// Sweeper (every 30 s):
+//  - expire payments not confirmed within RESERVATION_SECONDS and give back what they reserved
+//  - recover payments stuck in PROCESSING for more than RECOVERY_AFTER_SECONDS
 setInterval(async () => {
   try {
     const { rows } = await pool.query(
-      `UPDATE payment_transactions
-          SET status = 'EXPIRED', failure_code = 'TRANSACTION_EXPIRED',
-              failure_message = 'Not confirmed in time', completed_at = now(), updated_at = now()
-        WHERE status = 'PENDING_OTP' AND created_at < now() - make_interval(secs => $1)
-        RETURNING id`,
-      [TX_TTL],
+      `SELECT * FROM payment_transactions
+        WHERE status = 'PENDING_OTP' AND created_at < now() - make_interval(secs => $1)`,
+      [RESERVATION_SECONDS],
     );
-    for (const r of rows) await clearOtp(r.id);
+    for (const tx of rows) await endPending(tx, 'EXPIRED', 'TRANSACTION_EXPIRED', 'Not confirmed in time', 'sweeper');
     if (rows.length) log(SERVICE, 'info', 'expired transactions', { count: rows.length });
+
+    const stuck = await pool.query(
+      `SELECT * FROM payment_transactions
+        WHERE status = 'PROCESSING' AND updated_at < now() - make_interval(secs => $1) LIMIT 20`,
+      [RECOVERY_AFTER_SECONDS],
+    );
+    for (const tx of stuck.rows) {
+      await recoverPayment(tx).catch((err) => log(SERVICE, 'error', 'recovery attempt failed', { transactionId: tx.id, error: err.message }));
+    }
   } catch (err) {
-    log(SERVICE, 'error', 'expiry sweep failed', { error: err.message });
+    log(SERVICE, 'error', 'sweep failed', { error: err.message });
   }
-}, 30_000).unref();
+}, SWEEP_INTERVAL_MS).unref();
 
 start(app, SERVICE, PORT);

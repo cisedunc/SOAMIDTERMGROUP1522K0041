@@ -22,7 +22,12 @@ export default function Home() {
       <section className="account" aria-labelledby="account-title">
         <h1 id="account-title" className="account__greeting">Hello, {user.fullName}</h1>
         <p className="account__balance-label">Available balance</p>
-        <p className="account__balance">{vnd(user.balance)}</p>
+        <p className="account__balance">{vnd(user.availableBalance ?? user.balance)}</p>
+        {user.held > 0 && (
+          <p className="muted">
+            {vnd(user.balance)} on the account · {vnd(user.held)} held for payments waiting for their OTP
+          </p>
+        )}
         <dl className="details">
           <div>
             <dt>Phone</dt>

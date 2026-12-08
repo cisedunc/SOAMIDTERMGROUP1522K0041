@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: iBanking – Tuition Payment API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Public API of the tuition payment subsystem, served through the API gateway.
     All endpoints except login need `Authorization: Bearer <JWT>`.
@@ -82,9 +82,13 @@ paths:
   /payments:
     post:
       tags: [Payments]
-      summary: Create a payment transaction and email an OTP
+      summary: Start a payment - reserve the fee, hold the money, email an OTP
       description: |
         Payer details come from the logged-in account; the amount comes from tuition-service (full payment only).
+        The tuition fee is locked for this payment and the amount is held on the payer's account right away
+        (reservation pattern), so a second payer for the same fee (409) or a payment the available balance
+        cannot cover (422) is refused before any OTP is sent. Not confirmed within `RESERVATION_SECONDS`
+        (default 600) -> EXPIRED, and both are released.
         Sending the same `Idempotency-Key` again returns the transaction created the first time (200).
       parameters:
         - name: Idempotency-Key
@@ -103,7 +107,7 @@ paths:
                 acceptTerms: { type: boolean, enum: [true] }
       responses:
         '201':
-          description: Transaction created (PENDING_OTP), OTP sent
+          description: Transaction created (PENDING_OTP), fee locked, amount held, OTP sent
           content:
             application/json:
               schema:
@@ -129,8 +133,8 @@ paths:
         '400': { $ref: '#/components/responses/ValidationError' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { description: 'STUDENT_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '409': { description: 'NO_OUTSTANDING_TUITION | TUITION_BEING_PROCESSED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '422': { description: 'INSUFFICIENT_BALANCE', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: 'NO_OUTSTANDING_TUITION | TUITION_BEING_PROCESSED | TUITION_ALREADY_PAID', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: 'INSUFFICIENT_BALANCE (available balance = balance - held)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
     get:
       tags: [Payments]
       summary: Transaction history of the logged-in user (newest first)
@@ -195,9 +199,11 @@ paths:
       tags: [Payments]
       summary: Verify the OTP and run the payment
       description: |
-        Re-checks everything at confirm time, then: lock tuition → debit account → mark tuition PAID →
-        SUCCESS → confirmation email. On failure the money is refunded / the lock released and the
-        transaction becomes FAILED with a failure code.
+        After the OTP: check the fee lock is still this payment's → capture the held amount → mark the
+        tuition PAID → SUCCESS → confirmation email. On a definite failure the money is refunded (if it was
+        captured), the hold and the lock are released and the transaction becomes FAILED with a failure code.
+        If a service does not answer, the payment stays PROCESSING and 202 is returned; a recovery sweeper
+        settles it (SUCCESS, or FAILED with PAYMENT_INTERRUPTED / RECOVERY_REFUNDED).
       parameters: [{ $ref: '#/components/parameters/TxId' }]
       requestBody:
         required: true
@@ -218,16 +224,26 @@ paths:
                 properties:
                   transaction: { $ref: '#/components/schemas/Transaction' }
                   balanceAfter: { type: integer, example: 31500000 }
+        '202':
+          description: Accepted, outcome not known yet (still PROCESSING); check GET /payments/{id} later
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transaction: { $ref: '#/components/schemas/Transaction' }
+                  pending: { type: boolean, example: true }
+                  message: { type: string }
         '400': { description: 'OTP_INVALID (details.attemptsLeft) | VALIDATION_ERROR', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: 'TRANSACTION_NOT_FOUND', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: 'TRANSACTION_ALREADY_PROCESSED | TUITION_BEING_PROCESSED | TUITION_ALREADY_PAID', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '410': { description: 'OTP_EXPIRED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '422': { description: 'INSUFFICIENT_BALANCE | OTP_ATTEMPTS_EXCEEDED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: 'OTP_ATTEMPTS_EXCEEDED (transaction FAILED, hold and fee released)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /payments/{id}/cancel:
     post:
       tags: [Payments]
-      summary: Cancel a transaction that is still waiting for its OTP
+      summary: Cancel a transaction that is still waiting for its OTP (releases the hold and the fee)
       parameters: [{ $ref: '#/components/parameters/TxId' }]
       responses:
         '200':
@@ -259,7 +275,9 @@ components:
         fullName: { type: string, example: Nguyễn Văn An }
         phone: { type: string, example: '0901234567' }
         email: { type: string, format: email, example: an@example.com }
-        balance: { type: integer, description: Available balance in VND, example: 50000000 }
+        balance: { type: integer, description: Money on the account (VND), example: 50000000 }
+        held: { type: integer, description: Held for payments waiting for their OTP (VND), example: 0 }
+        availableBalance: { type: integer, description: balance - held; what a new payment may use, example: 50000000 }
     Fee:
       type: object
       properties:
@@ -289,7 +307,12 @@ components:
         amount: { type: integer }
         status: { type: string, enum: [PENDING_OTP, PROCESSING, SUCCESS, FAILED, EXPIRED, CANCELLED] }
         otpExpiresAt: { type: string, format: date-time, nullable: true }
-        failureCode: { type: string, nullable: true, example: INSUFFICIENT_BALANCE }
+        reservedUntil: { type: string, format: date-time, description: The fee and the money are reserved until then (PENDING_OTP) }
+        failureCode:
+          type: string
+          nullable: true
+          example: INSUFFICIENT_BALANCE
+          description: e.g. INSUFFICIENT_BALANCE, TUITION_BEING_PROCESSED, OTP_ATTEMPTS_EXCEEDED, CANCELLED_BY_USER, TRANSACTION_EXPIRED, PAYMENT_INTERRUPTED, RECOVERY_REFUNDED
         failureMessage: { type: string, nullable: true }
         createdAt: { type: string, format: date-time }
         completedAt: { type: string, format: date-time, nullable: true }

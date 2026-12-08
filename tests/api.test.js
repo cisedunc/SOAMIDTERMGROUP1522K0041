@@ -57,6 +57,8 @@ describe('authentication and gateway', () => {
     const r = await api('GET', '/users/me', { token: an });
     assert.equal(r.body.fullName, 'Nguyễn Văn An');
     assert.equal(r.body.balance, 50_000_000);
+    assert.equal(r.body.held, 0);
+    assert.equal(r.body.availableBalance, 50_000_000);
   });
 });
 
@@ -162,7 +164,7 @@ describe('OTP and payment', () => {
     assert.ok(hist.body.items.some((t) => t.id === tx.id && t.status === 'SUCCESS'));
   });
 
-  test('5 wrong OTPs -> 422 and the transaction FAILS', async () => {
+  test('5 wrong OTPs -> 422, the transaction FAILS and the held money is released', async () => {
     const tx = (await pay(an, '522H0002')).body.transaction;
     await otpFor(tx.id);
     let last;
@@ -174,6 +176,9 @@ describe('OTP and payment', () => {
     const t = await api('GET', `/payments/${tx.id}`, { token: an });
     assert.equal(t.body.status, 'FAILED');
     assert.equal(t.body.failureCode, 'OTP_ATTEMPTS_EXCEEDED');
+    const me = (await api('GET', '/users/me', { token: an })).body;
+    assert.equal(me.held, 0);
+    assert.equal((await api('GET', '/tuitions/522H0002', { token: an })).body.payable, true);
   });
 
   test('cancel -> CANCELLED, and it can no longer be confirmed', async () => {
@@ -203,5 +208,52 @@ describe('OTP and payment', () => {
     assert.equal(r.status, 410);
     assert.equal(r.body.code, 'OTP_EXPIRED');
     await api('POST', `/payments/${tx.id}/cancel`, { token: an });
+  });
+});
+
+describe('reservation: money and fee are held when the payment starts', () => {
+  let binh;
+  let hai;
+  before(async () => {
+    [binh, hai] = await Promise.all([login('binh'), login('hai')]);
+  });
+  const me = async (token) => (await api('GET', '/users/me', { token })).body;
+
+  test('start holds the amount: balance unchanged, available balance drops', async () => {
+    const r = await pay(binh, '524H0012'); // 9,800,000 out of 20,000,000
+    assert.equal(r.status, 201);
+    assert.ok(r.body.transaction.reservedUntil);
+    const p = await me(binh);
+    assert.equal(p.balance, 20_000_000);
+    assert.equal(p.held, 9_800_000);
+    assert.equal(p.availableBalance, 10_200_000);
+
+    // Held money cannot be spent twice: 11,200,000 > available 10,200,000 (even though balance is 20,000,000)
+    const second = await pay(binh, '524H0013');
+    assert.equal(second.status, 422);
+    assert.equal(second.body.code, 'INSUFFICIENT_BALANCE');
+
+    // The fee is locked too: another payer is refused at once, before any OTP is sent
+    const other = await pay(hai, '524H0012');
+    assert.equal(other.status, 409);
+    assert.equal(other.body.code, 'TUITION_BEING_PROCESSED');
+
+    // Cancel gives everything back
+    await api('POST', `/payments/${r.body.transaction.id}/cancel`, { token: binh });
+    const after = await me(binh);
+    assert.equal(after.held, 0);
+    assert.equal(after.availableBalance, 20_000_000);
+    assert.equal((await api('GET', '/tuitions/524H0012', { token: binh })).body.payable, true);
+  });
+
+  test('confirm captures the held amount exactly once', async () => {
+    const tx = (await pay(binh, '524H0012')).body.transaction;
+    const ok = await api('POST', `/payments/${tx.id}/confirm`, { token: binh, body: { otp: await otpFor(tx.id) } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.balanceAfter, 10_200_000);
+    const p = await me(binh);
+    assert.equal(p.balance, 10_200_000);
+    assert.equal(p.held, 0);
+    assert.equal(p.availableBalance, 10_200_000);
   });
 });

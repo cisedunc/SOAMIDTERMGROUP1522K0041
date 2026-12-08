@@ -85,7 +85,8 @@ export default function Pay() {
   const info = lookup.state === 'found' ? lookup.data : null;
   const fee = info?.outstanding || null;
   const amount = fee?.amount ?? null;
-  const enough = amount !== null && user.balance >= amount;
+  const available = user.availableBalance ?? user.balance;
+  const enough = amount !== null && available >= amount;
 
   // Why the confirm button is disabled, in the order the user should fix things
   let blocker = '';
@@ -105,12 +106,19 @@ export default function Pay() {
         body: { mssv: info.mssv, acceptTerms: true },
         headers: { 'Idempotency-Key': idemKey.current },
       });
+      // A replayed request (same Idempotency-Key) may return a payment that has already ended
+      if (res.transaction.status !== 'PENDING_OTP') {
+        navigate(`/payments/${res.transaction.id}`);
+        return;
+      }
       setTx(res.transaction);
       setStep('otp');
       setCooldownUntil(Date.now() + RESEND_COOLDOWN_MS);
+      refresh().catch(() => {}); // the amount is now held: available balance drops
     } catch (err) {
       setError(err.message);
       idemKey.current = newKey();
+      refresh().catch(() => {});
     } finally {
       setBusy(false);
     }
@@ -128,6 +136,11 @@ export default function Pay() {
     try {
       const res = await api('POST', `/payments/${tx.id}/confirm`, { body: { otp } });
       await refresh().catch(() => {});
+      if (res.pending) {
+        // 202: the outcome is not known yet; recovery finishes it, the receipt shows the final status
+        navigate(`/payments/${tx.id}`, { state: { message: res.message } });
+        return;
+      }
       navigate(`/payments/${tx.id}`, { state: { justPaid: true, balanceAfter: res.balanceAfter } });
     } catch (err) {
       if (TERMINAL.has(err.code)) {
@@ -165,6 +178,7 @@ export default function Pay() {
     } catch {
       /* already finished: the receipt shows the real status */
     }
+    await refresh().catch(() => {}); // the held amount is available again
     navigate(`/payments/${tx.id}`);
   }
 
@@ -245,9 +259,14 @@ export default function Pay() {
           <div className="slip__totals">
             <div>
               <span className="field__label">Available balance</span>
-              <span className={`slip__figure ${amount !== null && !enough ? 'text-error' : ''}`}>
-                {vnd(user.balance)}
+              <span className={`slip__figure ${amount !== null && !enough && !locked ? 'text-error' : ''}`}>
+                {vnd(available)}
               </span>
+              {user.held > 0 && (
+                <span className="slip__note">
+                  {vnd(user.balance)} on the account, {vnd(user.held)} held for payments waiting for their OTP
+                </span>
+              )}
             </div>
             <div>
               <span className="field__label">Amount to pay</span>
@@ -258,6 +277,10 @@ export default function Pay() {
             <p>Tuition payment terms</p>
             <ol>
               <li>Only the full tuition fee can be paid; partial payments are not supported.</li>
+              <li>
+                When you confirm, the tuition fee is reserved for you and the amount is held on your account until
+                you enter the OTP. If you cancel, or do not finish within 10 minutes, both are released.
+              </li>
               <li>The amount is taken from your account as soon as the payment succeeds and cannot be reversed.</li>
               <li>The OTP is sent to the payer's email, is valid for 5 minutes and works only once.</li>
               <li>Check the student ID and the student's name carefully before you confirm.</li>
@@ -283,6 +306,10 @@ export default function Pay() {
         {step === 'otp' && tx && (
           <form className="otp" onSubmit={confirm} aria-labelledby="otp-title">
             <h2 id="otp-title">Verify with your OTP</h2>
+            <p className="alert alert--info">
+              The tuition fee is reserved for you and {vnd(tx.amount)} is held on your account until{' '}
+              {dateTime(tx.reservedUntil)}.
+            </p>
             <p>
               A 6-digit code has been sent to <strong>{user.email}</strong>.{' '}
               {otpLeft > 0 ? (

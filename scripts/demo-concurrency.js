@@ -1,9 +1,12 @@
 /**
  * Concurrency demo + test, end to end through the API gateway (like the real UI).
  *
- *   Scenario 1  one account, two payments at once whose total > balance  -> exactly one succeeds
- *   Scenario 2  two accounts pay the same tuition fee at once             -> exactly one succeeds
- *   Scenario 3  the same transaction confirmed 5 times at once (double click) -> charged once
+ *   Scenario 1  one account starts two payments at once whose total > balance -> only one can hold the money
+ *   Scenario 2  two accounts start paying the same tuition fee at once         -> only one gets the fee
+ *   Scenario 3  the same transaction confirmed 5 times at once (double click)  -> charged once
+ *
+ * Reservation pattern: the fee is locked and the money held when a payment STARTS, so scenarios 1
+ * and 2 are decided right there - the loser is refused before an OTP is ever sent.
  *
  * Needs FRESH seed data:   docker compose down -v && docker compose up --build
  * OTPs are read from the email inbox:
@@ -58,13 +61,16 @@ async function otpFor(txId) {
   throw new Error(`No OTP email found for ${txId}`);
 }
 
+const startPayment = (token, mssv) => api('POST', '/payments', { token, body: { mssv, acceptTerms: true } });
 async function createPayment(token, mssv) {
-  const r = await api('POST', '/payments', { token, body: { mssv, acceptTerms: true } });
+  const r = await startPayment(token, mssv);
   if (r.status !== 201) throw new Error(`create payment ${mssv} failed: ${JSON.stringify(r.body)}`);
   return r.body.transaction;
 }
+const confirm = async (token, tx) => api('POST', `/payments/${tx.id}/confirm`, { token, body: { otp: await otpFor(tx.id) } });
 
-const balanceOf = async (token) => (await api('GET', '/users/me', { token })).body.balance;
+const me = async (token) => (await api('GET', '/users/me', { token })).body;
+const balanceOf = async (token) => (await me(token)).balance;
 const feeStatus = async (token, mssv) => (await api('GET', `/tuitions/${mssv}`, { token })).body.fees[0].status;
 
 (async () => {
@@ -75,36 +81,33 @@ const feeStatus = async (token, mssv) => (await api('GET', `/tuitions/${mssv}`, 
   }
 
   // ------------------------------------------------------------------ Scenario 1
-  console.log('\nScenario 1: binh (20,000,000) confirms 18,500,000 + 15,000,000 at the same time');
-  const t1 = await createPayment(binh, '522H0001');
-  const t2 = await createPayment(binh, '522H0002');
-  const [o1, o2] = await Promise.all([otpFor(t1.id), otpFor(t2.id)]);
-  const s1 = await Promise.all([
-    api('POST', `/payments/${t1.id}/confirm`, { token: binh, body: { otp: o1 } }),
-    api('POST', `/payments/${t2.id}/confirm`, { token: binh, body: { otp: o2 } }),
-  ]);
-  s1.forEach((r, i) => console.log(`  confirm ${i ? '522H0002' : '522H0001'} -> ${r.status} ${r.body.code || r.body.transaction.status}`));
-  const paid1 = s1.filter((r) => r.status === 200);
+  console.log('\nScenario 1: binh (20,000,000) starts 18,500,000 and 15,000,000 at the same time');
+  const s1 = await Promise.all([startPayment(binh, '522H0001'), startPayment(binh, '522H0002')]);
+  s1.forEach((r, i) => console.log(`  start ${i ? '522H0002' : '522H0001'} -> ${r.status} ${r.body.code || r.body.transaction.status}`));
+  const won1 = s1.filter((r) => r.status === 201);
+  check(won1.length === 1, 'exactly one payment could hold the money');
+  check(s1.some((r) => r.status === 422 && r.body.code === 'INSUFFICIENT_BALANCE'), 'the other was refused at once: INSUFFICIENT_BALANCE (no OTP sent)');
+  const held1 = await me(binh);
+  console.log(`  binh: balance ${vnd(held1.balance)}, held ${vnd(held1.held)}, available ${vnd(held1.availableBalance)}`);
+  const tx1 = won1[0].body.transaction;
+  const c1 = await confirm(binh, tx1);
+  console.log(`  confirm the winner -> ${c1.status} ${c1.body.code || c1.body.transaction.status}`);
   const bal1 = await balanceOf(binh);
-  check(paid1.length === 1, 'exactly one payment succeeded');
-  check(s1.some((r) => r.status === 422 && r.body.code === 'INSUFFICIENT_BALANCE'), 'the other was rejected: INSUFFICIENT_BALANCE');
-  check(bal1 === 20_000_000 - paid1[0]?.body.transaction.amount && bal1 >= 0, `balance = ${vnd(bal1)} (never negative, debited once)`);
+  check(c1.status === 200 && bal1 === 20_000_000 - tx1.amount, `balance = ${vnd(bal1)} (debited once, never negative)`);
 
   // ------------------------------------------------------------------ Scenario 2
-  console.log('\nScenario 2: an and chau both pay 523H0005 (4,500,000) at the same time');
-  const [ta, tc] = await Promise.all([createPayment(an, '523H0005'), createPayment(chau, '523H0005')]);
-  const [oa, oc] = await Promise.all([otpFor(ta.id), otpFor(tc.id)]);
+  console.log('\nScenario 2: an and chau both start paying 523H0005 (4,500,000) at the same time');
   const [anBefore, chauBefore] = await Promise.all([balanceOf(an), balanceOf(chau)]);
-  const s2 = await Promise.all([
-    api('POST', `/payments/${ta.id}/confirm`, { token: an, body: { otp: oa } }),
-    api('POST', `/payments/${tc.id}/confirm`, { token: chau, body: { otp: oc } }),
-  ]);
-  s2.forEach((r, i) => console.log(`  confirm by ${i ? 'chau' : 'an'} -> ${r.status} ${r.body.code || r.body.transaction.status}`));
-  const charged = (await balanceOf(an)) !== anBefore ? 1 : 0;
-  const charged2 = (await balanceOf(chau)) !== chauBefore ? 1 : 0;
-  check(s2.filter((r) => r.status === 200).length === 1, 'exactly one payer succeeded');
-  check(s2.some((r) => r.status === 409), 'the other got 409 (fee being processed / already paid)');
-  check(charged + charged2 === 1, 'only the winner was charged');
+  const s2 = await Promise.all([startPayment(an, '523H0005'), startPayment(chau, '523H0005')]);
+  s2.forEach((r, i) => console.log(`  start by ${i ? 'chau' : 'an'} -> ${r.status} ${r.body.code || r.body.transaction.status}`));
+  const winner = s2[0].status === 201 ? an : chau;
+  check(s2.filter((r) => r.status === 201).length === 1, 'exactly one payer got the fee');
+  check(s2.some((r) => r.status === 409 && r.body.code === 'TUITION_BEING_PROCESSED'), 'the other got 409 TUITION_BEING_PROCESSED (no OTP sent)');
+  const won2 = s2.find((r) => r.status === 201);
+  const c2 = won2 ? await confirm(winner, won2.body.transaction) : null;
+  console.log(`  confirm by ${winner === an ? 'an' : 'chau'} -> ${c2?.status} ${c2?.body.code || c2?.body.transaction.status}`);
+  const charged = ((await balanceOf(an)) !== anBefore ? 1 : 0) + ((await balanceOf(chau)) !== chauBefore ? 1 : 0);
+  check(charged === 1, 'only the winner was charged');
   check((await feeStatus(an, '523H0005')) === 'PAID', 'tuition 523H0005 is PAID');
 
   // ------------------------------------------------------------------ Scenario 3

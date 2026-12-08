@@ -51,7 +51,7 @@ function expect(cond, label) {
 }
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: 2, locale: 'en-GB' });
   try {
     // Login
@@ -87,6 +87,8 @@ function expect(cond, label) {
     const txId = (await created.json()).transaction.id;
     await page.getByRole('heading', { name: 'Verify with your OTP' }).waitFor();
     expect(await page.getByLabel('Student ID (MSSV)').getAttribute('readonly') !== null, 'slip is locked during OTP');
+    await page.getByText(/^The tuition fee is reserved for you/).waitFor();
+    expect(await page.getByText('31,500,000 VND').first().isVisible(), 'amount is held at start: available balance drops to 31,500,000');
     await shot(page, 'otp');
 
     const code = await otpFor(txId);

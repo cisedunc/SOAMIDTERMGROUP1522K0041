@@ -9,8 +9,10 @@ CREATE TABLE users (
   phone         VARCHAR(15)  NOT NULL CHECK (phone ~ '^0[0-9]{9,10}$'),
   email         VARCHAR(120) NOT NULL UNIQUE CHECK (position('@' IN email) > 1),
   balance       BIGINT       NOT NULL DEFAULT 0 CHECK (balance >= 0),   -- whole VND, never negative
+  held          BIGINT       NOT NULL DEFAULT 0 CHECK (held >= 0),      -- reserved by payments waiting for their OTP
   created_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
-  updated_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
+  updated_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  CHECK (held <= balance)                                              -- available = balance - held, never negative
 );
 
 -- Every balance change is recorded once per (transaction, type).
@@ -27,6 +29,22 @@ CREATE TABLE ledger_entries (
   UNIQUE (transaction_id, type)
 );
 CREATE INDEX idx_ledger_user ON ledger_entries (user_id, created_at DESC);
+
+-- Reservation pattern: a payment HOLDS its amount as soon as it starts (before the OTP is sent).
+--   HELD --capture (OTP confirmed)--> CAPTURED   (the money leaves the account: balance and held drop)
+--   HELD --release (cancel / expiry / failure)--> RELEASED (the money is available again)
+-- available = balance - held. Holding is one conditional UPDATE (balance - held >= amount), so
+-- several payments started at once on one account can never reserve more than it has (scenario 1).
+CREATE TABLE holds (
+  transaction_id UUID        PRIMARY KEY,               -- payment_db.payment_transactions.id (logical)
+  user_id        BIGINT      NOT NULL REFERENCES users(id),
+  amount         BIGINT      NOT NULL CHECK (amount > 0),
+  status         VARCHAR(10) NOT NULL DEFAULT 'HELD' CHECK (status IN ('HELD', 'CAPTURED', 'RELEASED')),
+  expires_at     TIMESTAMPTZ NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_holds_active ON holds (status, expires_at) WHERE status = 'HELD';
 
 -- Seed data. Password for every account: 123456
 -- Change the emails to inboxes you control (e.g. yourname+an@gmail.com) to receive

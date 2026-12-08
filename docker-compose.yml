@@ -62,6 +62,10 @@ services:
       ACCOUNT_URL: http://account-service:3001
       TUITION_URL: http://tuition-service:3002
       NOTIFICATION_URL: http://notification-service:3004
+      # Reservation and recovery timings (override from the shell or .env, e.g. for the recovery demo)
+      RESERVATION_SECONDS: ${RESERVATION_SECONDS:-600}
+      RECOVERY_AFTER_SECONDS: ${RECOVERY_AFTER_SECONDS:-60}
+      SWEEP_INTERVAL_MS: ${SWEEP_INTERVAL_MS:-30000}
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
